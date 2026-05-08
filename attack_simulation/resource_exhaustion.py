@@ -9,37 +9,42 @@ from __future__ import annotations
 
 import argparse
 import logging
+import multiprocessing as mp
 import os
-import threading
 import time
 from datetime import datetime
+from multiprocessing.synchronize import Event as MpEvent
 
 LOGGER = logging.getLogger("resource_exhaustion")
 
-_stop_event = threading.Event()
 
-
-def _cpu_burn() -> None:
-    while not _stop_event.is_set():
+def _cpu_burn(stop_event: MpEvent) -> None:
+    while not stop_event.is_set():
         # tight loop; periodic check keeps it interruptible
-        for _ in range(10_000):
+        for _ in range(100_000):
             pass
 
 
 def run(duration_sec: int, intensity: int) -> None:
     intensity = max(1, min(10, intensity))
-    cpu_threads = max(1, (os.cpu_count() or 1) * intensity // 5)  # 1..2x cores
+    cores = os.cpu_count() or 1
+    # intensity 1..4 => fewer than all cores; 5 => all cores; 6..10 => mild oversubscription up to 2x
+    cpu_processes = max(1, cores * intensity // 5)
     mem_mb_per_intensity = 64
     target_mb = mem_mb_per_intensity * intensity
 
     LOGGER.info("[%s] START resource_exhaustion duration=%ds intensity=%d "
-                "cpu_threads=%d target_mem_MB=%d",
+                "cores=%d cpu_processes=%d target_mem_MB=%d",
                 datetime.utcnow().isoformat(timespec="seconds"),
-                duration_sec, intensity, cpu_threads, target_mb)
+                duration_sec, intensity, cores, cpu_processes, target_mb)
 
-    threads = [threading.Thread(target=_cpu_burn, daemon=True) for _ in range(cpu_threads)]
-    for t in threads:
-        t.start()
+    stop_event = mp.Event()
+    procs = [
+        mp.Process(target=_cpu_burn, args=(stop_event,), daemon=True)
+        for _ in range(cpu_processes)
+    ]
+    for p in procs:
+        p.start()
 
     ballast: list[bytearray] = []
     try:
@@ -57,9 +62,14 @@ def run(duration_sec: int, intensity: int) -> None:
         LOGGER.info("Allocated ~%d MB of memory ballast", allocated // (1024 * 1024))
         time.sleep(duration_sec)
     finally:
-        _stop_event.set()
-        for t in threads:
-            t.join(timeout=2)
+        stop_event.set()
+        for p in procs:
+            p.join(timeout=2)
+        for p in procs:
+            if p.is_alive():
+                LOGGER.warning("Worker pid=%s did not exit cleanly; terminating", p.pid)
+                p.terminate()
+                p.join(timeout=1)
         ballast.clear()
         LOGGER.info("[%s] STOP resource_exhaustion",
                     datetime.utcnow().isoformat(timespec="seconds"))
